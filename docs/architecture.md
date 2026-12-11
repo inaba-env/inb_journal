@@ -310,6 +310,27 @@ python3 ~/.secretary/bin/catchup.py alert --dry-run
 
 ---
 
+## E. GitHub の動きのタイムライン（`/github`）
+
+本人だけが見るページ。決めたリポジトリの Issue・PR・ウォッチ中のブランチのコミットを Supabase に貯め、日付ごとのタイムラインで出す。ほかの記録と違い、Mac が閉じていても動くよう、取り込みは DB の側から起動する。
+
+```mermaid
+flowchart LR
+  CRON["pg_cron\n2 分おき"] --> KICK["gh_request_sync\n（取り込み中・間隔待ちなら何もしない）"]
+  KICK -- "pg_net で POST\n（合言葉つき）" --> API["Vercel\n/api/github/sync"]
+  API -- "GraphQL（差分だけ。owner ごとに 1 リクエスト）" --> GH[("GitHub")]
+  API -- "gh_begin_sync / gh_finish_sync" --> DB[("Supabase\ngh_* テーブル")]
+  PAGE["/github の画面"] -- "開いたとき gh_state を 1 回" --> DB
+  PAGE -- "30 秒おきに gh_changes（増えた行だけ）" --> DB
+  PAGE -- "「更新」・ブランチの木" --> KICK
+```
+
+- 画面を開いたときは GitHub に問い合わせない。表示の速さはここで決まる
+- 合言葉は Vercel の `GH_SYNC_SECRET` と、DB の Vault の `gh_sync_secret`。呼び先の URL も Vault（`gh_sync_url`）に置く。登録の SQL は `supabase/snippets/gh_sync_setup.sql`
+- 取り込みの中身・トークンの権限・表示を軽くするための決まりは [README](../README.md#githubgithub)
+
+---
+
 ## DB の設計
 
 マイグレーションは `supabase/migrations/`、テーブルの一覧は [README](../README.md#データ)、何をどこに入れるかは [`recording-rules.md`](recording-rules.md)。設計で効いている決まりだけ挙げる。
@@ -324,8 +345,8 @@ python3 ~/.secretary/bin/catchup.py alert --dry-run
 
 ## 閲覧ページ（このリポジトリの `src/`）
 
-- Next.js（App Router）を Vercel に置き、**サーバー側で** secret key を使って Supabase を読む（ブラウザには鍵を出さない。環境変数に `NEXT_PUBLIC_` を付けない）
-- 登録画面はない。読むだけ
+- Next.js（App Router）を Vercel（関数は東京 `hnd1`。Supabase と同じ地域）に置き、**サーバー側で** secret key を使って Supabase を読む（ブラウザには鍵を出さない。環境変数に `NEXT_PUBLIC_` を付けない）
+- 登録画面はない。画面からの書き込みは、キャッチアップの反応と `/github` の設定（「ここまで見た」・ウォッチ・タグなど）だけで、どれも Server Action で本人か確かめてから DB の関数を呼ぶ
 - 誰が見られるか：会社の IP（`ALLOWED_IPS`）から来た人は公開分だけ、本人（`OWNER_EMAIL` でログイン）はすべて。判定は `src/proxy.ts` と `src/lib/access.ts` の2か所
 - 立ち上げ方・本番の手順は [README](../README.md)
 
