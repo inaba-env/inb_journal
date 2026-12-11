@@ -57,14 +57,18 @@ type Row = {
 /** DB の時刻（+00:00・小数秒つき）を、行の時刻と同じ「秒までの UTC」にそろえる（文字列のまま大小を比べるため） */
 const z = (s: string | null | undefined) => (s ? new Date(s).toISOString().replace(/\.\d{3}Z$/, "Z") : null);
 const t = (s: string) => Date.parse(s);
-const hm = (s: string) => { const d = new Date(s); return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`; };
-const fmt = (s: string) => { const d = new Date(s); return `${d.getMonth() + 1}/${d.getDate()} ${hm(s)}`; };
-const dayKey = (s: string) => { const d = new Date(s); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; };
+// 時刻・日付は日本時間で出す。サーバー（Vercel は UTC）とブラウザで同じ文字にしないと、描画の引き継ぎ（hydration）でずれて描き直しになる
+const JST_MS = 9 * 3_600_000;
+const jst = (s: string) => new Date(Date.parse(s) + JST_MS); // getUTC* で日本時間の値が取れる
+const p2 = (n: number) => String(n).padStart(2, "0");
+const hm = (s: string) => { const d = jst(s); return `${p2(d.getUTCHours())}:${p2(d.getUTCMinutes())}`; };
+const fmt = (s: string) => { const d = jst(s); return `${d.getUTCMonth() + 1}/${d.getUTCDate()} ${hm(s)}`; };
+const dayKey = (s: string) => { const d = jst(s); return `${d.getUTCFullYear()}-${p2(d.getUTCMonth() + 1)}-${p2(d.getUTCDate())}`; };
 function dayLabel(key: string) {
   const today = dayKey(new Date().toISOString());
   const yest = dayKey(new Date(Date.now() - 86_400_000).toISOString());
-  const d = new Date(key + "T00:00:00");
-  const md = `${d.getMonth() + 1}/${d.getDate()}（${"日月火水木金土"[d.getDay()]}）`;
+  const d = new Date(key + "T00:00:00Z");
+  const md = `${d.getUTCMonth() + 1}/${d.getUTCDate()}（${"日月火水木金土"[d.getUTCDay()]}）`;
   return key === today ? `今日 ${md}` : key === yest ? `昨日 ${md}` : md;
 }
 const ago = (s: string) => {
@@ -482,7 +486,7 @@ export function Catchup({ initialJson }: { initialJson: string }) {
             </button>
           ))}
           <span className="sep" />
-          <button className="ghost" onClick={() => kick("manual")} disabled={!!syncing} title={syncTitle}>
+          <button className="ghost" onClick={() => kick("manual")} disabled={!!syncing} title={syncTitle} suppressHydrationWarning>
             {syncing ? (syncing === "older" ? "さかのぼり中…" : "取り込み中…") : `⟳ ${lastSync ? ago(lastSync.started_at) : "更新"}`}
           </button>
           <button className={`ghost ${panel === "settings" ? "on" : ""}`} onClick={() => setPanel(panel === "settings" ? null : "settings")} title="ウォッチ・リポジトリ・設定">⚙</button>
