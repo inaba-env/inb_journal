@@ -13,5 +13,5 @@ create extension if not exists pg_cron;
 -- 2 分おき。レート制限の残りが少ないときは gh_request_sync が飛ばす（gh_settings.next_sync_at）
 select cron.schedule('gh-sync', '*/2 * * * *', $$select public.gh_request_sync('auto')$$);
 
--- pg_net の応答の記録は 6 時間で消える（既定）。cron の実行記録は溜まるので 1 日 1 回 7 日より前を消す
-select cron.schedule('gh-sync-cleanup', '17 3 * * *', $$delete from cron.job_run_details where end_time < now() - interval '7 days'$$);
+-- pg_net の応答の記録は 6 時間で消える（既定）。gh-sync の実行記録は 2 分おきに溜まるので、1 日 1 回 7 日より前を消す（ほかのジョブの記録には触れない）
+select cron.schedule('gh-sync-cleanup', '17 3 * * *', $$delete from cron.job_run_details where jobid in (select jobid from cron.job where jobname = 'gh-sync') and end_time < now() - interval '7 days'$$);
