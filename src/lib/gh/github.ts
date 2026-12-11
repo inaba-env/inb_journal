@@ -88,19 +88,19 @@ export type PagedTask = {
   build: (after: string | null) => string; // `alias: field(...) { ... }` を返す
   page: (data: any) => { nodes: any[]; pageInfo: { hasNextPage: boolean; endCursor: string | null } } | null;
   onNodes: (nodes: any[], data: any) => void;
-  heavy?: boolean;
+  /** 重いタスク（初回・さかのぼり）は、同じ値どうしを 1 リクエストにまとめ、値ごとに別のリクエストで並べて走らせる */
+  heavy?: string;
+  repo?: string;
 };
 
 export async function runPaged(owner: GhOwner, tasks: PagedTask[], counter: GqlCounter, maxRounds = 20): Promise<void> {
-  // 重いタスク（初回・さかのぼり）は 1 つずつ別リクエストにして並べて走らせ、待ち時間を縮める。
+  // 重いタスク（初回・さかのぼり）はリポジトリ・ウォッチごとに別リクエストにして並べて走らせ、待ち時間を縮める。
   // 軽いタスク（ふだんの差分）は全部を 1 リクエストにまとめる。
-  const heavy = tasks.filter((t) => t.heavy);
+  const heavy = new Map<string, PagedTask[]>();
+  for (const t of tasks) if (t.heavy) heavy.set(t.heavy, [...(heavy.get(t.heavy) ?? []), { ...t, heavy: undefined }]);
   const light = tasks.filter((t) => !t.heavy);
-  if (heavy.length) {
-    await Promise.all([
-      runPaged(owner, light, counter, maxRounds),
-      ...heavy.map((t) => runPaged(owner, [{ ...t, heavy: false }], counter, maxRounds)),
-    ]);
+  if (heavy.size) {
+    await Promise.all([runPaged(owner, light, counter, maxRounds), ...[...heavy.values()].map((g) => runPaged(owner, g, counter, maxRounds))]);
     return;
   }
   let pending = tasks.map((t) => ({ t, after: null as string | null }));

@@ -42,17 +42,16 @@ export function claudeReason(o: { body?: string | null; labels?: string[]; headR
 }
 
 // ---------- GraphQL の断片 ----------
-const ITEM_FIELDS = `
-  __typename
-  ... on Issue { id number title state createdAt updatedAt closedAt author { login } body
-    labels(first: 20) { nodes { name } } repository { nameWithOwner } }
-  ... on PullRequest { id number title state isDraft createdAt updatedAt closedAt mergedAt author { login } body
-    headRefName baseRefName labels(first: 20) { nodes { name } } repository { nameWithOwner }
-    commits(last: 1) { totalCount nodes { commit { message statusCheckRollup { state } } } } }`;
+const ISSUE_FIELDS = `
+  __typename id number title state createdAt updatedAt closedAt author { login } body
+  labels(first: 20) { nodes { name } } repository { nameWithOwner }`;
+const PR_FIELDS = `
+  __typename id number title state isDraft createdAt updatedAt closedAt mergedAt author { login } body
+  headRefName baseRefName labels(first: 20) { nodes { name } } repository { nameWithOwner }
+  commits(last: 1) { totalCount nodes { commit { message statusCheckRollup { state } } } }`;
 
 // 開いている PR の CI・draft だけを軽く取り直す（CI の完了では updatedAt が動かないため）
-const PR_LIGHT_FIELDS = `
-  ... on PullRequest { id isDraft commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } }`;
+const PR_LIGHT_FIELDS = `id isDraft commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }`;
 
 function toItem(n: any): ItemRow | null {
   if (!n?.id || !n.repository) return null;
@@ -71,28 +70,35 @@ function toItem(n: any): ItemRow | null {
   };
 }
 
-/** 検索クエリは 256 文字までなので、repo: を詰められるだけ詰めて分ける */
-function chunkRepoQueries(repos: string[], rest: string): string[] {
-  const out: string[] = [];
-  let cur: string[] = [];
-  const len = (rs: string[]) => [...rs.map((r) => `repo:${r}`), rest].join(" ").length;
-  for (const r of repos) {
-    if (cur.length && len([...cur, r]) > 240) {
-      out.push([...cur.map((x) => `repo:${x}`), rest].join(" "));
-      cur = [];
-    }
-    cur.push(r);
-  }
-  if (cur.length) out.push([...cur.map((x) => `repo:${x}`), rest].join(" "));
-  return out;
-}
-
-function searchTask(alias: string, query: string, fields: string, onNodes: (nodes: any[]) => void): PagedTask {
+/**
+ * リポジトリの Issue か PR を、更新の新しい順に since（〜until）の分だけ取る。
+ * 検索（search）は fine-grained PAT だと private リポジトリが 1 件も返らないので使わず、リポジトリごとの一覧を読む。
+ * 同じ owner のリポジトリはエイリアスで 1 リクエストにまとめる（runPaged）
+ */
+function repoTask(alias: string, repo: string, conn: "issues" | "pullRequests", o: { since?: string; until?: string; open?: boolean; fields?: string; first?: number }, onNodes: (nodes: any[]) => void): PagedTask {
+  const [owner, name] = repo.split("/");
+  const filter = [
+    o.open ? "states: OPEN" : "",
+    conn === "issues" && o.since ? `filterBy: { since: ${q(o.since)} }` : "",
+    o.open ? "" : "orderBy: { field: UPDATED_AT, direction: DESC }",
+  ].filter(Boolean).join(", ");
+  // PR は本文・コミットを持つので小さめに
+  const first = o.first ?? (conn === "issues" ? 100 : 50);
   return {
     alias,
-    build: (after) => `${alias}: search(type: ISSUE, query: ${q(query)}, first: 100${after ? `, after: ${q(after)}` : ""}) {
-      pageInfo { hasNextPage endCursor } nodes { ${fields} } }`,
-    page: (d) => d,
+    repo,
+    build: (after) => `${alias}: repository(owner: ${q(owner)}, name: ${q(name)}) {
+      c: ${conn}(first: ${first}${filter ? `, ${filter}` : ""}${after ? `, after: ${q(after)}` : ""}) {
+        pageInfo { hasNextPage endCursor } nodes { ${o.fields ?? (conn === "issues" ? ISSUE_FIELDS : PR_FIELDS)} } } }`,
+    page: (d) => {
+      const c = d?.c;
+      if (!c) return null;
+      const all: any[] = (c.nodes ?? []).filter(Boolean);
+      const nodes = o.open ? all : all.filter((x) => (!o.since || x.updatedAt >= o.since) && (!o.until || x.updatedAt <= o.until));
+      // 更新の新しい順なので、since より古いものが出たらそこで止める
+      const done = !o.open && !!o.since && all.some((x) => x.updatedAt < o.since!);
+      return { nodes, pageInfo: { hasNextPage: c.pageInfo.hasNextPage && !done, endCursor: c.pageInfo.endCursor } };
+    },
     onNodes,
   };
 }
@@ -239,25 +245,29 @@ async function collectDelta(
       groups.set(since, [...(groups.get(since) ?? []), r.name]);
     }
     for (const [since, names] of groups) {
-      if (since === "NEW") {
-        // 初回：直近 14 日に動いたもの + 開いているもの全部（「何日も動きがない」を出すため）
-        for (const qs of chunkRepoQueries(names, `updated:>=${iso(started - WINDOW_DAYS * DAY)}`)) tasks.push({ ...searchTask(`s${n++}`, qs, ITEM_FIELDS, collect), heavy: true });
-        for (const qs of chunkRepoQueries(names, "is:open")) tasks.push({ ...searchTask(`s${n++}`, qs, ITEM_FIELDS, collect), heavy: true });
-      } else {
-        for (const qs of chunkRepoQueries(names, `updated:>=${since}`)) tasks.push(searchTask(`s${n++}`, qs, ITEM_FIELDS, collect));
+      for (const repo of names) {
+        if (since === "NEW") {
+          // 初回：直近 14 日に動いたもの + 開いているもの全部（「何日も動きがない」を出すため）
+          const from = iso(started - WINDOW_DAYS * DAY);
+          for (const conn of ["issues", "pullRequests"] as const) {
+            tasks.push({ ...repoTask(`r${n++}`, repo, conn, { since: from }, collect), heavy: repo });
+            tasks.push({ ...repoTask(`r${n++}`, repo, conn, { open: true }, collect), heavy: repo });
+          }
+        } else {
+          // Issue は since で絞れるので 10 件ずつ。PR は絞れず更新の新しい順に読むだけなので、本文ごと読む数を 3 件にする（3 件とも新しければ次へ進む）
+          for (const conn of ["issues", "pullRequests"] as const) tasks.push(repoTask(`r${n++}`, repo, conn, { since, first: conn === "issues" ? 10 : 3 }, collect));
+          // 開いている PR の CI・draft を軽く取り直す
+          tasks.push(repoTask(`r${n++}`, repo, "pullRequests", { open: true, fields: PR_LIGHT_FIELDS }, (nodes) => {
+            for (const x of nodes) if (x?.id) light.push({ id: x.id, is_draft: !!x.isDraft, ci_state: x.commits?.nodes?.at(-1)?.commit?.statusCheckRollup?.state ?? null });
+          }));
+        }
       }
-    }
-    const known = repos.filter((r) => r.synced_at).map((r) => r.name);
-    for (const qs of known.length ? chunkRepoQueries(known, "is:pr is:open") : []) {
-      tasks.push(searchTask(`s${n++}`, qs, PR_LIGHT_FIELDS, (nodes) => {
-        for (const x of nodes) if (x?.id) light.push({ id: x.id, is_draft: !!x.isDraft, ci_state: x.commits?.nodes?.at(-1)?.commit?.statusCheckRollup?.state ?? null });
-      }));
     }
     for (const w of watches) {
       let since = w.synced_at ? Date.parse(w.synced_at) - OVERLAP_MS : Date.parse(oldestOf(w.repo));
       // CI がまだ終わっていないコミットがあれば、その時刻から取り直して結果を拾う
       if (w.pending_since) since = Math.min(since, Date.parse(w.pending_since) - 1000);
-      tasks.push({ ...watchTask(`w${w.id}`, w, iso(since), null, (c) => commits.push(...c), watchMeta), heavy: !w.synced_at });
+      tasks.push({ ...watchTask(`w${w.id}`, w, iso(since), null, (c) => commits.push(...c), watchMeta), heavy: w.synced_at ? undefined : `w${w.id}` });
     }
     if (tasks.length) await runPaged(owner, tasks, counter);
   }));
@@ -287,13 +297,16 @@ async function collectOlder(inp: SyncInput, counter: GqlCounter, items: ItemRow[
     for (const r of reposBy.get(owner) ?? []) groups.set(r.oldest_loaded!, [...(groups.get(r.oldest_loaded!) ?? []), r.name]);
     for (const [to, names] of groups) {
       const from = iso(Date.parse(to) - WINDOW_DAYS * DAY);
-      for (const qs of chunkRepoQueries(names, `updated:${from}..${iso(Date.parse(to))}`)) tasks.push(searchTask(`s${n++}`, qs, ITEM_FIELDS, collect));
+      for (const repo of names) {
+        for (const conn of ["issues", "pullRequests"] as const) tasks.push(repoTask(`r${n++}`, repo, conn, { since: from, until: iso(Date.parse(to)) }, collect));
+      }
     }
     for (const w of watchesBy.get(owner) ?? []) {
       const to = repos.find((r) => r.name === w.repo)?.oldest_loaded;
       if (!to) continue;
       tasks.push(watchTask(`w${w.id}`, w, iso(Date.parse(to) - WINDOW_DAYS * DAY), iso(Date.parse(to)), (c) => commits.push(...c), watchMeta));
     }
-    if (tasks.length) await runPaged(owner, tasks.map((t) => ({ ...t, heavy: true })), counter);
+    // さかのぼりは量が多いので、リポジトリ（ウォッチ）ごとに別のリクエストにして並べて走らせる
+    if (tasks.length) await runPaged(owner, tasks.map((t) => ({ ...t, heavy: t.alias.startsWith("w") ? t.alias : (t as any).repo ?? t.alias })), counter);
   }));
 }
