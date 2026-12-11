@@ -44,11 +44,11 @@ type GqlError = { message: string; type?: string; path?: (string | number)[] };
 function describeError(owner: GhOwner, e: GqlError): string {
   const msg = e.message ?? "";
   if (e.type === "FORBIDDEN" || /not accessible by (personal access|integration)/i.test(msg)) {
-    const field = (e.path ?? []).filter((p) => typeof p === "string").at(-1);
-    const need =
-      field === "statusCheckRollup" ? "Commit statuses の Read（CI の結果）"
-      : field && ["history", "target", "ref", "refs", "compare", "defaultBranchRef", "commits"].includes(String(field)) ? "Contents の Read（ブランチ・コミット）"
-      : `「${field ?? "?"}」を読む権限`;
+    // どの列で断られたかは path 全体で見る（PR のコミットは commits.nodes の要素ごと null になる）
+    const path = (e.path ?? []).filter((p): p is string => typeof p === "string");
+    const need = path.includes("statusCheckRollup") ? "Commit statuses の Read（CI の結果）"
+      : path.some((p) => ["commits", "commit", "history", "target", "ref", "refs", "compare", "defaultBranchRef"].includes(p)) ? "Contents の Read（ブランチ・コミット・CI）"
+      : `「${path.at(-1) ?? "?"}」を読む権限`;
     return `${TOKEN_ENV[owner]}（${owner}）の権限が足りない：${need}`;
   }
   return `${owner}: ${msg.slice(0, 200)}`;
