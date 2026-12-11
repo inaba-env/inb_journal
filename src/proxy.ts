@@ -2,7 +2,8 @@ import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
 import { clientIp, isAllowedIp } from "@/lib/access";
 
-const PUBLIC_PATHS = ["/login"];
+// /api/github/sync は DB（pg_net）から呼ばれる取り込みの入口。合言葉はルートの側で確かめる
+const PUBLIC_PATHS = ["/login", "/api/github/sync"];
 // 本人（OWNER_EMAIL）だけが開けるページ。チームの IP から来ても通さない
 const OWNER_ONLY_PATHS = ["/github"];
 
